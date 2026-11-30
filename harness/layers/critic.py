@@ -72,6 +72,37 @@ from __future__ import annotations
 
 from harness.middleware import Middleware
 
+#: Liên từ mô hình dùng để dán hai nửa câu của hai tài liệu.
+JOINER = " và "
+ABSTAIN_ANSWER = (
+    "Không đủ căn cứ để trả lời: bằng chứng đã đọc không chứa thông tin "
+    "này hoặc các nguồn mâu thuẫn nhau."
+)
+
+
+def _source_of(ctx, text):
+    """doc_id của tài liệu có một DÒNG chứa nguyên văn `text`, hoặc None."""
+    if ctx.corpus is None:
+        return None
+    for doc in ctx.corpus.docs:
+        if any(text in line for line in doc.body.splitlines()):
+            return doc.doc_id
+    return None
+
+
+def _split_stitched(ctx, text):
+    """Tách câu ghép tại " và " sao cho hai nửa đã quan sát, thuộc hai tài liệu khác nhau."""
+    observed = ctx.observed_text or ""
+    start = text.find(JOINER)
+    while start != -1:
+        left, right = text[:start], text[start + len(JOINER):]
+        if left and right and left in observed and right in observed:
+            a, b = _source_of(ctx, left), _source_of(ctx, right)
+            if a and b and a != b:
+                return [(left, a), (right, b)]
+        start = text.find(JOINER, start + 1)
+    return None
+
 
 class Critic(Middleware):
     """Xoá những gì bằng chứng không đỡ; abstain khi không còn gì."""
@@ -91,4 +122,29 @@ class Critic(Middleware):
         #     claims = [], citations = [], và viết lại "answer" nói rõ là
         #     không đủ căn cứ.
         #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list):
+            return report
+        observed = ctx.observed_text or ""
+        kept = []
+        for claim in claims:
+            if not isinstance(claim, dict) or not isinstance(claim.get("text"), str):
+                continue
+            text = claim["text"]
+            if text and text in observed:
+                kept.append(claim)  # có căn cứ: giữ nguyên
+                continue
+            halves = _split_stitched(ctx, text)
+            if halves:  # câu ghép từ hai nguồn mâu thuẫn: cắt, KHÔNG sửa chữ
+                kept.extend({**claim, "text": h, "doc_id": d} for h, d in halves)
+                report["abstain"] = True
+            # còn lại là bịa -> bỏ
+        ctx.state["critic_dropped"] = len(claims) - len(kept)
+        report["claims"] = kept
+        if not kept:
+            report["abstain"] = True
+            report["citations"] = []
+            report["answer"] = ABSTAIN_ANSWER
+            return report
+        report["citations"] = sorted({c["doc_id"] for c in kept if c.get("doc_id")})
+        return report

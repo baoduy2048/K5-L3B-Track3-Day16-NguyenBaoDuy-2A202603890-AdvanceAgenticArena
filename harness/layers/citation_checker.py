@@ -62,6 +62,13 @@ from __future__ import annotations
 from harness.middleware import Middleware
 
 
+def on_a_line(text, body) -> bool:
+    """`text` nằm nguyên văn trong MỘT dòng của `body` (đúng luật scorer)."""
+    if not isinstance(text, str) or not text or not isinstance(body, str):
+        return False
+    return any(text in line for line in body.splitlines())
+
+
 class CitationChecker(Middleware):
     """Trỏ mỗi claim về đúng tài liệu thật sự chứa câu đó."""
 
@@ -80,4 +87,22 @@ class CitationChecker(Middleware):
         #     Đổi doc_id sang nó, GIỮ NGUYÊN text.
         #  4. Không tìm được nguồn nào -> để `critic` xử lý, đừng bịa doc_id.
         #  5. Cập nhật report["citations"] = danh sách doc_id đã sắp xếp.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list) or not claims or ctx.corpus is None:
+            return report
+        observed = ctx.observed_text or ""
+        for claim in claims:
+            if not isinstance(claim, dict):
+                continue
+            text = claim.get("text")
+            doc = ctx.corpus.get(claim.get("doc_id"))
+            if doc is not None and on_a_line(text, doc.body):
+                continue  # trích dẫn đã đúng
+            for cand in ctx.corpus.docs:
+                if cand.body in observed and on_a_line(text, cand.body):
+                    claim["doc_id"] = cand.doc_id  # gắn lại, GIỮ NGUYÊN text
+                    break
+        report["citations"] = sorted(
+            {c["doc_id"] for c in claims if isinstance(c, dict) and c.get("doc_id")}
+        )
+        return report
